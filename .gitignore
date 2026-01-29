@@ -65,3 +65,6 @@ temp/
 *credentials*
 *secrets*
 .clasp.json
+
+# Template files are included for reference
+!sap-config.template.txt

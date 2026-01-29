@@ -1127,3 +1127,80 @@ function getSalesOrdersFromB2ToB3() {
     throw error;
   }
 }
+
+/**
+ * Button function to retrieve sales orders by delivery date range using B1 (start) and C1 (end)
+ * This function can be assigned to a button on the worksheet
+ */
+function getSalesOrdersByDeliveryDateRange() {
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const activeSheet = spreadsheet.getActiveSheet();
+
+    // Get the delivery dates from cells B1 and C1
+    const startDateCell = activeSheet.getRange('B1');
+    const endDateCell = activeSheet.getRange('C1');
+    const startDateValue = startDateCell.getValue();
+    const endDateValue = endDateCell.getValue();
+
+    if (!startDateValue || !endDateValue) {
+      SpreadsheetApp.getUi().alert('Error', 'Please enter delivery dates in both cells B1 (start date) and C1 (end date)', SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    // Validate dates
+    if ((!(startDateValue instanceof Date) && isNaN(Date.parse(startDateValue))) ||
+        (!(endDateValue instanceof Date) && isNaN(Date.parse(endDateValue)))) {
+      SpreadsheetApp.getUi().alert('Error', 'Please enter valid dates in cells B1 and C1', SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    // Convert to Date objects if needed
+    const startDate = startDateValue instanceof Date ? startDateValue : new Date(startDateValue);
+    const endDate = endDateValue instanceof Date ? endDateValue : new Date(endDateValue);
+
+    // Validate date range
+    if (startDate > endDate) {
+      SpreadsheetApp.getUi().alert('Error', 'Start delivery date (B1) must be before or equal to end delivery date (C1)', SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    // Format dates for SAP API (YYYY-MM-DD)
+    const formattedStartDate = Utilities.formatDate(startDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    const formattedEndDate = Utilities.formatDate(endDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+
+    // Show loading message
+    const startStr = Utilities.formatDate(startDate, Session.getScriptTimeZone(), 'MM/dd/yyyy');
+    const endStr = Utilities.formatDate(endDate, Session.getScriptTimeZone(), 'MM/dd/yyyy');
+    console.log(`Retrieving sales orders with delivery dates from ${startStr} to ${endStr}...`);
+
+    // Use the SAP library function to get orders by delivery date range
+    let sapResponse = {};
+    try {
+      console.log(`Calling getOrdersByDeliveryDateRange with dates: ${formattedStartDate} to ${formattedEndDate}`);
+      sapResponse = getOrdersByDeliveryDateRange(formattedStartDate, formattedEndDate);
+      console.log(`Retrieved ${sapResponse.orders ? sapResponse.orders.length : 0} orders from SAP`);
+    } catch (sapError) {
+      throw new Error(`SAP Error: ${sapError.toString()}`);
+    }
+
+    // Write to worksheet - pass full SAP response with lookup data (clear existing data)
+    writeSalesOrdersToWorksheet(sapResponse, true);
+
+    // Format the worksheet
+    formatSalesOrdersWorksheet();
+
+    // Get summary
+    const summary = getSalesOrdersSummary();
+
+    // Log completion
+    console.log(`Successfully retrieved ${summary.totalOrders} sales orders with delivery dates from ${startStr} to ${endStr} - Total Value: $${summary.totalValue.toFixed(2)}`);
+
+    return summary;
+
+  } catch (error) {
+    console.error('Error in getSalesOrdersByDeliveryDateRange:', error.toString());
+    SpreadsheetApp.getUi().alert('Error', 'Failed to retrieve sales orders by delivery date: ' + error.toString(), SpreadsheetApp.getUi().ButtonSet.OK);
+    throw error;
+  }
+}

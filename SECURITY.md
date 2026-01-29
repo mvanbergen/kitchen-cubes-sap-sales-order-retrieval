@@ -9,7 +9,7 @@ This project requires SAP Business One credentials to function. These credential
 
 **Step 1**: Copy the template configuration
 ```bash
-cp sap-config.template.js sap-config.js
+cp sap-config.template.txt sap-config.js
 ```
 
 **Step 2**: Edit `sap-config.js` with your actual credentials
@@ -75,12 +75,12 @@ credentials.json       # Any additional credential files
 
 ### Files Included in Repository
 ```
-sap-config.template.js  # Template with placeholder values
-shared/SAPUtils.js     # SAP integration (with placeholder config)
-Code.js               # Main application logic
-README.md             # User documentation
+sap-config.template.txt  # Template with placeholder values
+shared/SAPUtils.js      # SAP integration
+Code.js                # Main application logic
+README.md              # User documentation
 TECHNICAL_ARCHITECTURE.md  # Technical documentation
-SECURITY.md           # This security guide
+SECURITY.md            # This security guide
 ```
 
 ## Deployment Checklist

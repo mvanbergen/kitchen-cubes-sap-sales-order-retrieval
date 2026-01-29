@@ -6,24 +6,37 @@
 // Configuration object - loaded from separate config file
 // Note: In Google Apps Script, include sap-config.js before this file
 // For local development, credentials are loaded from sap-config.js
-const SAP_CONFIG = {
-  SAP_BASE_URL: 'https://YOUR_SAP_SERVER:50000/b1s/v1',
-  COMPANY_DB: 'YOUR_COMPANY_DATABASE',
-  USERNAME: 'your_username',
-  PASSWORD: 'your_password'
-};
+
+/**
+ * Get SAP configuration - uses global SAP_CONFIG or fallback
+ * @returns {Object} SAP configuration object
+ */
+function getSAPConfig() {
+  if (typeof SAP_CONFIG !== 'undefined') {
+    return SAP_CONFIG;
+  }
+
+  // Fallback configuration for development/testing
+  return {
+    SAP_BASE_URL: 'https://YOUR_SAP_SERVER:50000/b1s/v1',
+    COMPANY_DB: 'YOUR_COMPANY_DATABASE',
+    USERNAME: 'your_username',
+    PASSWORD: 'your_password'
+  };
+}
 
 /**
  * Authenticate with SAP B1 and return session cookie
  * @returns {string} Session cookie for authenticated requests
  */
 function authenticateWithSAP() {
-  const loginUrl = `${SAP_CONFIG.SAP_BASE_URL}/Login`;
+  const config = getSAPConfig();
+  const loginUrl = `${config.SAP_BASE_URL}/Login`;
 
   const loginPayload = {
-    'CompanyDB': SAP_CONFIG.COMPANY_DB,
-    'UserName': SAP_CONFIG.USERNAME,
-    'Password': SAP_CONFIG.PASSWORD
+    'CompanyDB': config.COMPANY_DB,
+    'UserName': config.USERNAME,
+    'Password': config.PASSWORD
   };
 
   const options = {
@@ -106,7 +119,7 @@ function authenticateWithSAP() {
  * @returns {Array} Array of sales order objects
  */
 function getSalesOrdersByDateLEGACY(sessionCookie, date) {
-  const ordersUrl = `${SAP_CONFIG.SAP_BASE_URL}/Orders?$filter=DocDate eq '${date}'`;
+  const ordersUrl = `${getSAPConfig().SAP_BASE_URL}/Orders?$filter=DocDate eq '${date}'`;
 
   const options = {
     'method': 'GET',
@@ -144,18 +157,161 @@ function getSalesOrdersByDateLEGACY(sessionCookie, date) {
 }
 
 /**
+ * Combined authentication and data fetch for delivery date range filtering
+ * @param {string} startDate - Start delivery date in YYYY-MM-DD format
+ * @param {string} endDate - End delivery date in YYYY-MM-DD format
+ * @returns {Array} Array of sales order objects
+ */
+function getOrdersByDeliveryDateRange(startDate, endDate) {
+  const config = getSAPConfig();
+  const loginUrl = `${config.SAP_BASE_URL}/Login`;
+  const ordersUrl = `${config.SAP_BASE_URL}/Orders?$filter=DocDueDate ge '${startDate}' and DocDueDate le '${endDate}'`;
+
+  const loginPayload = {
+    'CompanyDB': config.COMPANY_DB,
+    'UserName': config.USERNAME,
+    'Password': config.PASSWORD
+  };
+
+  const loginOptions = {
+    'method': 'POST',
+    'headers': {
+      'Content-Type': 'application/json'
+    },
+    'payload': JSON.stringify(loginPayload),
+    'muteHttpExceptions': true
+  };
+
+  try {
+    Logger.log('Authenticating and fetching orders by delivery date range...');
+    Logger.log('Delivery date range:', startDate, 'to', endDate);
+
+    // Step 1: Login
+    const loginResponse = UrlFetchApp.fetch(loginUrl, loginOptions);
+
+    if (loginResponse.getResponseCode() !== 200) {
+      const errorText = loginResponse.getContentText();
+      throw new Error(`Login failed: ${loginResponse.getResponseCode()}. ${errorText}`);
+    }
+
+    // Step 2: Extract session cookie
+    const headers = loginResponse.getAllHeaders();
+    let sessionCookie = null;
+
+    if (headers['Set-Cookie']) {
+      const cookies = Array.isArray(headers['Set-Cookie']) ? headers['Set-Cookie'] : [headers['Set-Cookie']];
+
+      for (const cookie of cookies) {
+        if (cookie && cookie.includes('B1SESSION')) {
+          sessionCookie = cookie.split(';')[0].trim();
+          break;
+        }
+      }
+    }
+
+    if (!sessionCookie) {
+      throw new Error('No session cookie found in login response');
+    }
+
+    Logger.log('Session cookie extracted successfully');
+
+    // Step 3: Fetch orders by delivery date range
+    const ordersOptions = {
+      'method': 'GET',
+      'headers': {
+        'Cookie': sessionCookie,
+        'Content-Type': 'application/json'
+      },
+      'muteHttpExceptions': true
+    };
+
+    Logger.log('Orders URL:', ordersUrl);
+
+    const ordersResponse = UrlFetchApp.fetch(ordersUrl, ordersOptions);
+    const responseCode = ordersResponse.getResponseCode();
+
+    Logger.log('Orders response code:', responseCode);
+
+    if (responseCode !== 200) {
+      const errorText = ordersResponse.getContentText();
+      Logger.log('Orders error response:', errorText);
+      throw new Error(`Orders fetch failed: ${responseCode}. ${errorText}`);
+    }
+
+    const data = JSON.parse(ordersResponse.getContentText());
+    const orders = data.value || [];
+
+    Logger.log(`Successfully fetched ${orders.length} orders for delivery date range ${startDate} to ${endDate}`);
+
+    // Step 4: Build lookup tables for data enrichment
+    let colorLookup = {};
+    let shippingMethodsLookup = {};
+    let warehouseLocationsLookup = {};
+    let contactsLookup = {};
+    let deliveryZonesLookup = {};
+    let salesPeopleLookup = {};
+
+    // Get lookup data with the existing session
+    try {
+      colorLookup = getColorLookup(sessionCookie);
+      shippingMethodsLookup = getShippingMethodsLookup(sessionCookie);
+      warehouseLocationsLookup = getWarehouseLocationsLookup(sessionCookie);
+      Logger.log('=== About to call getContactsLookup for delivery date range ===');
+      contactsLookup = getContactsLookup(sessionCookie, orders);
+      Logger.log('=== Completed getContactsLookup call for delivery date range ===');
+      deliveryZonesLookup = getDeliveryZonesLookup(sessionCookie);
+      salesPeopleLookup = getSalesPeopleLookup(sessionCookie);
+      Logger.log('Successfully retrieved lookup tables for delivery date range');
+    } catch (lookupError) {
+      Logger.log('Lookup tables failed for delivery date range, proceeding without them: ' + lookupError.toString());
+    }
+
+    // Step 5: Logout
+    try {
+      const logoutOptions = {
+        'method': 'POST',
+        'headers': { 'Cookie': sessionCookie },
+        'muteHttpExceptions': true
+      };
+      UrlFetchApp.fetch(`${config.SAP_BASE_URL}/Logout`, logoutOptions);
+    } catch (logoutError) {
+      Logger.log('Logout error (ignored): ' + logoutError.toString());
+    }
+
+    // Return structured response like retrieveSalesOrdersForDate
+    return {
+      orders: orders,
+      colorLookup: colorLookup,
+      shippingMethodsLookup: shippingMethodsLookup,
+      warehouseLocationsLookup: warehouseLocationsLookup,
+      contactsLookup: contactsLookup,
+      deliveryZonesLookup: deliveryZonesLookup,
+      salesPeopleLookup: salesPeopleLookup,
+      startDate: startDate,
+      endDate: endDate,
+      totalOrders: orders.length
+    };
+
+  } catch (error) {
+    Logger.log('Delivery date range fetch error: ' + error.toString());
+    throw error;
+  }
+}
+
+/**
  * Combined authentication and data fetch in one operation to minimize session timeout risk
  * @param {string} date - Date in YYYY-MM-DD format
  * @returns {Array} Array of sales order objects
  */
 function getOrdersWithFreshAuth(date) {
-  const loginUrl = `${SAP_CONFIG.SAP_BASE_URL}/Login`;
-  const ordersUrl = `${SAP_CONFIG.SAP_BASE_URL}/Orders?$filter=DocDate eq '${date}'`;
+  const config = getSAPConfig();
+  const loginUrl = `${config.SAP_BASE_URL}/Login`;
+  const ordersUrl = `${config.SAP_BASE_URL}/Orders?$filter=DocDate eq '${date}'`;
 
   const loginPayload = {
-    'CompanyDB': SAP_CONFIG.COMPANY_DB,
-    'UserName': SAP_CONFIG.USERNAME,
-    'Password': SAP_CONFIG.PASSWORD
+    'CompanyDB': config.COMPANY_DB,
+    'UserName': config.USERNAME,
+    'Password': config.PASSWORD
   };
 
   const loginOptions = {
@@ -274,7 +430,7 @@ function getOrdersWithFreshAuth(date) {
         'headers': { 'Cookie': sessionCookie },
         'muteHttpExceptions': true
       };
-      UrlFetchApp.fetch(`${SAP_CONFIG.SAP_BASE_URL}/Logout`, logoutOptions);
+      UrlFetchApp.fetch(`${config.SAP_BASE_URL}/Logout`, logoutOptions);
     } catch (logoutError) {
       Logger.log('Logout error (ignored): ' + logoutError.toString());
     }
@@ -294,7 +450,7 @@ function getOrdersWithFreshAuth(date) {
  * @returns {Object|null} Single sales order object or null if not found
  */
 function getSingleOrderByDocNum(sessionCookie, docNum) {
-  const orderUrl = `${SAP_CONFIG.SAP_BASE_URL}/Orders?$filter=DocNum eq ${docNum}`;
+  const orderUrl = `${getSAPConfig().SAP_BASE_URL}/Orders?$filter=DocNum eq ${docNum}`;
 
   const options = {
     'method': 'GET',
@@ -333,7 +489,7 @@ function getSingleOrderByDocNum(sessionCookie, docNum) {
  */
 function getColorLookup(sessionCookie) {
   try {
-    const colorUrl = `${SAP_CONFIG.SAP_BASE_URL}/U_CF_CABINETCOLORS`;
+    const colorUrl = `${getSAPConfig().SAP_BASE_URL}/U_CF_CABINETCOLORS`;
     Logger.log(`Fetching color lookup table from: ${colorUrl}`);
 
     const options = {
@@ -378,7 +534,7 @@ function getColorLookup(sessionCookie) {
  */
 function getShippingMethodsLookup(sessionCookie) {
   try {
-    const shippingUrl = `${SAP_CONFIG.SAP_BASE_URL}/ShippingTypes`;
+    const shippingUrl = `${getSAPConfig().SAP_BASE_URL}/ShippingTypes`;
     Logger.log(`Fetching shipping methods lookup from: ${shippingUrl}`);
 
     const options = {
@@ -426,7 +582,7 @@ function getShippingMethodsLookup(sessionCookie) {
  */
 function getWarehouseLocationsLookup(sessionCookie) {
   try {
-    const warehouseUrl = `${SAP_CONFIG.SAP_BASE_URL}/Warehouses`;
+    const warehouseUrl = `${getSAPConfig().SAP_BASE_URL}/Warehouses`;
     Logger.log(`Fetching warehouse locations lookup from: ${warehouseUrl}`);
 
     const options = {
@@ -501,7 +657,7 @@ function getContactsLookup(sessionCookie, orders) {
         continue; // Skip orders without contact person codes
       }
 
-      const orderUrl = `${SAP_CONFIG.SAP_BASE_URL}/Orders(${order.DocEntry})?$expand=BusinessPartner&$select=DocEntry,ContactPersonCode,BusinessPartner`;
+      const orderUrl = `${getSAPConfig().SAP_BASE_URL}/Orders(${order.DocEntry})?$expand=BusinessPartner&$select=DocEntry,ContactPersonCode,BusinessPartner`;
 
 
       const response = UrlFetchApp.fetch(orderUrl, options);
@@ -571,7 +727,7 @@ function getDeliveryZonesLookup(sessionCookie) {
 
   // Use the working primary method
   try {
-    const url = `${SAP_CONFIG.SAP_BASE_URL}/UserFieldsMD?$filter=Name eq 'DeliveryZone' and TableName eq 'ORDR'`;
+    const url = `${getSAPConfig().SAP_BASE_URL}/UserFieldsMD?$filter=Name eq 'DeliveryZone' and TableName eq 'ORDR'`;
     Logger.log(`Fetching delivery zones from: ${url}`);
 
     const options = {
@@ -647,7 +803,7 @@ function getSalesPeopleLookup(sessionCookie) {
 
     // Paginate through all salespeople
     while (hasMoreRecords) {
-      const salesPeopleUrl = `${SAP_CONFIG.SAP_BASE_URL}/SalesPersons?$top=${pageSize}&$skip=${skip}`;
+      const salesPeopleUrl = `${getSAPConfig().SAP_BASE_URL}/SalesPersons?$top=${pageSize}&$skip=${skip}`;
       Logger.log(`Fetching salespeople page: skip=${skip}, top=${pageSize}`);
 
       const response = UrlFetchApp.fetch(salesPeopleUrl, options);
@@ -735,7 +891,7 @@ function getSalesPeopleLookup(sessionCookie) {
  * @returns {Object|null} Item group object with name information
  */
 function getItemGroup(sessionCookie, groupCode) {
-  const itemGroupUrl = `${SAP_CONFIG.SAP_BASE_URL}/ItemGroups(${groupCode})`;
+  const itemGroupUrl = `${getSAPConfig().SAP_BASE_URL}/ItemGroups(${groupCode})`;
 
   const options = {
     'method': 'GET',
@@ -773,7 +929,7 @@ function getItemGroup(sessionCookie, groupCode) {
  * @returns {Object|null} Item object with details including group information
  */
 function getItemDetails(sessionCookie, itemCode) {
-  const itemUrl = `${SAP_CONFIG.SAP_BASE_URL}/Items('${itemCode}')`;
+  const itemUrl = `${getSAPConfig().SAP_BASE_URL}/Items('${itemCode}')`;
 
   const options = {
     'method': 'GET',
@@ -809,7 +965,8 @@ function getItemDetails(sessionCookie, itemCode) {
  * @param {string} sessionCookie - The authenticated session cookie
  */
 function logout(sessionCookie) {
-  const logoutUrl = `${SAP_CONFIG.SAP_BASE_URL}/Logout`;
+  const config = getSAPConfig();
+  const logoutUrl = `${config.SAP_BASE_URL}/Logout`;
 
   const options = {
     'method': 'POST',
