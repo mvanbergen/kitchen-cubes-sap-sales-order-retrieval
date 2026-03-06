@@ -336,8 +336,9 @@ function writeSalesOrdersToWorksheet(salesOrdersData, clearExisting = false) {
 
   // Note: If clearExisting = true, the worksheet was already recreated fresh in getSalesOrdersWorksheet()
 
-  // Get item code filter list from Command tab
+  // Get filter lists from Command tab
   const itemCodeFilterList = getItemCodeFilterList();
+  const shippingMethodFilterList = getShippingMethodFilterList();
 
   // Handle both old format (array) and new format (object with lookup data)
   let salesOrders = [];
@@ -374,6 +375,16 @@ function writeSalesOrdersToWorksheet(salesOrdersData, clearExisting = false) {
   const dataRows = [];
 
   salesOrders.forEach(order => {
+    // Check if order should be filtered out by shipping method
+    const transportationCode = order.TransportationCode || '';
+    const transportationName = shippingMethodsLookup[transportationCode] || transportationCode || '';
+
+    const shouldExcludeByShippingMethod = shippingMethodFilterList.includes(transportationName);
+    if (shouldExcludeByShippingMethod) {
+      console.log(`Filtering out order ${order.DocNum} due to shipping method: ${transportationName}`);
+      return; // Skip this entire order
+    }
+
     // Check if order has line items
     if (order.DocumentLines && order.DocumentLines.length > 0) {
       // Filter out line items that match the exclusion list
@@ -669,6 +680,41 @@ function getItemCodeFilterList() {
 
   } catch (error) {
     console.log('Error reading item code filter list:', error.toString());
+    return [];
+  }
+}
+
+/**
+ * Get the list of shipping methods to filter out from the Command tab
+ * Reads from cell E5 down to E25
+ * @returns {Array} Array of shipping method names to exclude from results
+ */
+function getShippingMethodFilterList() {
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const commandSheet = spreadsheet.getSheetByName('Command');
+
+    if (!commandSheet) {
+      console.log('Command sheet not found, no shipping method filtering will be applied');
+      return [];
+    }
+
+    const filterList = [];
+
+    // Read from E5 to E25
+    for (let row = 5; row <= 25; row++) {
+      const cellValue = commandSheet.getRange(row, 5).getValue(); // Column E
+
+      if (cellValue && cellValue.toString().trim() !== '') {
+        filterList.push(cellValue.toString().trim());
+      }
+    }
+
+    console.log(`Loaded ${filterList.length} shipping methods to filter out:`, filterList);
+    return filterList;
+
+  } catch (error) {
+    console.log('Error reading shipping method filter list:', error.toString());
     return [];
   }
 }
@@ -1202,5 +1248,379 @@ function getSalesOrdersByDeliveryDateRange() {
     console.error('Error in getSalesOrdersByDeliveryDateRange:', error.toString());
     SpreadsheetApp.getUi().alert('Error', 'Failed to retrieve sales orders by delivery date: ' + error.toString(), SpreadsheetApp.getUi().ButtonSet.OK);
     throw error;
+  }
+}
+
+// ============================================================================
+// CUSTOMER TICKLER FUNCTIONS
+// ============================================================================
+
+/**
+ * Gets or creates the "Customer Tickler" worksheet
+ * @param {boolean} forceNew - If true, deletes existing sheet and creates new one
+ * @returns {GoogleAppsScript.Spreadsheet.Sheet} The Customer Tickler worksheet
+ */
+function getCustomerTicklerWorksheet(forceNew = false) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  let worksheet = spreadsheet.getSheetByName('Customer Tickler');
+
+  if (forceNew && worksheet) {
+    // Delete existing sheet to start fresh
+    spreadsheet.deleteSheet(worksheet);
+    worksheet = null;
+  }
+
+  if (!worksheet) {
+    worksheet = spreadsheet.insertSheet('Customer Tickler');
+
+    // Set up headers
+    const headers = getCustomerTicklerHeaders();
+
+    worksheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    worksheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    worksheet.setFrozenRows(1);
+  }
+
+  return worksheet;
+}
+
+/**
+ * Gets headers for the Customer Tickler worksheet
+ * @returns {Array} Array of header names
+ */
+function getCustomerTicklerHeaders() {
+  return [
+    'Business Partner Name',
+    'Business Partner ID',
+    'Customer Group',
+    'Customer Name',
+    'Last Order Date',
+    'Last Order Amount',
+    'Sales Last 2 Years',
+    'Days Since Last Order'
+  ];
+}
+
+/**
+ * Retrieves business partners who haven't placed orders in the specified number of months
+ * Only includes business partners in the "Management Group" customer group
+ * @param {number} monthsThreshold - Number of months without orders (default: 3)
+ * @param {boolean} clearExisting - Whether to clear existing data in worksheet (default: false)
+ * @returns {Object[]} Array of customer tickler objects
+ */
+function getCustomerTicklerData(monthsThreshold = 3, clearExisting = false) {
+  try {
+    console.log(`Retrieving customer tickler data for business partners without orders in ${monthsThreshold} months...`);
+
+    // Calculate the cutoff date (monthsThreshold months ago)
+    const cutoffDate = new Date();
+    cutoffDate.setMonth(cutoffDate.getMonth() - monthsThreshold);
+    const formattedCutoffDate = Utilities.formatDate(cutoffDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+
+    // Calculate date for 2 years of sales data
+    const twoYearsAgo = new Date();
+    twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 2);
+    const formattedTwoYearsAgo = Utilities.formatDate(twoYearsAgo, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+
+    console.log(`Cutoff date for inactive customers: ${formattedCutoffDate}`);
+    console.log(`Sales data period: ${formattedTwoYearsAgo} to today`);
+
+    // Use the SAP library function to get customer tickler data
+    let sapResponse = {};
+    try {
+      console.log(`Calling SAPAPIFunctionsLibrary.getInactiveCustomers with cutoff date: ${formattedCutoffDate}`);
+
+      // Call the SAP function directly (it's in the shared SAPUtils.js file)
+      sapResponse = getInactiveCustomers(formattedCutoffDate, formattedTwoYearsAgo);
+
+      console.log(`Retrieved ${sapResponse.customers ? sapResponse.customers.length : 0} inactive customers from SAP`);
+    } catch (sapError) {
+      throw new Error(`SAP Error: ${sapError.toString()}`);
+    }
+
+    // Write to worksheet
+    writeCustomerTicklerToWorksheet(sapResponse, clearExisting, monthsThreshold);
+
+    // Log the results
+    console.log(`Retrieved ${sapResponse.customers ? sapResponse.customers.length : 0} inactive customers`);
+
+    return sapResponse.customers || [];
+
+  } catch (error) {
+    console.error('Error retrieving customer tickler data:', error.toString());
+    throw error;
+  }
+}
+
+/**
+ * Writes customer tickler data to the worksheet
+ * @param {Object[]|Object} customerData - Array of customer objects or response object
+ * @param {boolean} clearExisting - Whether to clear existing data (default: false)
+ * @param {number} monthsThreshold - Number of months threshold used for calculation
+ */
+function writeCustomerTicklerToWorksheet(customerData, clearExisting = false, monthsThreshold = 3) {
+  const worksheet = getCustomerTicklerWorksheet(clearExisting);
+
+  // Handle both array format and object with customers property
+  let customers = [];
+  let customerLookup = {};
+  let customerGroupLookup = {};
+
+  if (Array.isArray(customerData)) {
+    customers = customerData;
+  } else if (customerData && customerData.customers) {
+    customers = customerData.customers;
+    customerLookup = customerData.customerLookup || {};
+    customerGroupLookup = customerData.customerGroupLookup || {};
+  }
+
+  if (customers.length === 0) {
+    console.log('No customer tickler data to write to worksheet');
+    return;
+  }
+
+  const dataRows = [];
+
+  customers.forEach(customer => {
+    // Calculate days since last order
+    let daysSinceLastOrder = '';
+    if (customer.LastOrderDate) {
+      try {
+        const lastOrderDate = new Date(customer.LastOrderDate);
+        const today = new Date();
+        const timeDiff = today.getTime() - lastOrderDate.getTime();
+        daysSinceLastOrder = Math.floor(timeDiff / (1000 * 3600 * 24));
+      } catch (dateError) {
+        console.log(`Error calculating days since last order for customer ${customer.CardCode}: ${dateError.toString()}`);
+      }
+    }
+
+    // Format last order date
+    let formattedLastOrderDate = '';
+    if (customer.LastOrderDate) {
+      try {
+        const date = new Date(customer.LastOrderDate);
+        if (!isNaN(date.getTime())) {
+          formattedLastOrderDate = Utilities.formatDate(date, Session.getScriptTimeZone(), 'MM/dd/yyyy');
+        }
+      } catch (dateError) {
+        console.log(`Error formatting last order date for customer ${customer.CardCode}: ${dateError.toString()}`);
+      }
+    }
+
+    // Format currency values
+    const lastOrderAmount = customer.LastOrderAmount || 0;
+    const salesLast2Years = customer.SalesLast2Years || 0;
+
+    // Use lookup tables to get descriptive names
+    const customerGroupName = customerGroupLookup[customer.U_CustomerGroup] || customer.U_CustomerGroup || '';
+
+    // Try multiple lookup approaches for customer name
+    let customerName = '';
+    const customerId = customer.U_Customer;
+
+    // Debug logging for customer 305 specifically
+    if (String(customerId) === '305') {
+      console.log(`Customer 305 lookup debug:`);
+      console.log(`  Raw U_Customer value: "${customerId}" (type: ${typeof customerId})`);
+      console.log(`  String lookup: "${customerLookup[String(customerId)]}"`);
+      console.log(`  Number lookup: "${customerLookup[Number(customerId)]}"`);
+      console.log(`  Direct lookup: "${customerLookup[customerId]}"`);
+    }
+
+    // Try different lookup approaches
+    customerName = customerLookup[customerId] ||
+                  customerLookup[String(customerId)] ||
+                  customerLookup[Number(customerId)] ||
+                  customerId || '';
+
+    // If still showing "Please Select One", log it for debugging
+    if (customerName === "Please Select One") {
+      console.log(`Customer ${customer.CardCode} (${customer.CardName}) has U_Customer="${customerId}" which resolved to "Please Select One"`);
+    }
+
+    const row = [
+      customer.CardName || '',           // Business Partner Name
+      customer.CardCode || '',           // Business Partner ID
+      customerGroupName,                 // Customer Group (looked up name)
+      customerName,                      // Customer Name (looked up name)
+      formattedLastOrderDate,            // Last Order Date
+      lastOrderAmount,                   // Last Order Amount
+      salesLast2Years,                   // Sales Last 2 Years
+      daysSinceLastOrder                 // Days Since Last Order
+    ];
+
+    dataRows.push(row);
+  });
+
+  if (dataRows.length === 0) {
+    console.log('No data rows to write');
+    return;
+  }
+
+  // Write data starting from row 2 (after headers)
+  const startRow = clearExisting ? 2 : worksheet.getLastRow() + 1;
+  worksheet.getRange(startRow, 1, dataRows.length, dataRows[0].length).setValues(dataRows);
+
+  // Format currency columns
+  const lastOrderAmountColumn = 6; // Column F
+  const salesLast2YearsColumn = 7; // Column G
+
+  worksheet.getRange(startRow, lastOrderAmountColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
+  worksheet.getRange(startRow, salesLast2YearsColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
+
+  // Auto-resize columns
+  worksheet.autoResizeColumns(1, dataRows[0].length);
+
+  console.log(`Wrote ${dataRows.length} customer tickler records to worksheet starting at row ${startRow}`);
+}
+
+/**
+ * Button function to run Customer Tickler report with 3-month threshold
+ * This function can be assigned to a button on the Command worksheet
+ */
+function runCustomerTickler3Months() {
+  try {
+    console.log('Running Customer Tickler report for 3 months...');
+
+    // Get customer tickler data for 3 months (clear existing data)
+    getCustomerTicklerData(3, true);
+
+    // Format the worksheet
+    formatCustomerTicklerWorksheet();
+
+    // Get summary
+    const summary = getCustomerTicklerSummary();
+
+    console.log(`Successfully generated Customer Tickler report: ${summary.totalCustomers} inactive customers (3+ months)`);
+
+    return summary;
+
+  } catch (error) {
+    console.error('Error running Customer Tickler 3 months:', error.toString());
+    SpreadsheetApp.getUi().alert('Error', 'Failed to generate Customer Tickler report: ' + error.toString(), SpreadsheetApp.getUi().ButtonSet.OK);
+    throw error;
+  }
+}
+
+/**
+ * Button function to run Customer Tickler report with 6-month threshold
+ * This function can be assigned to a button on the Command worksheet
+ */
+function runCustomerTickler6Months() {
+  try {
+    console.log('Running Customer Tickler report for 6 months...');
+
+    // Get customer tickler data for 6 months (clear existing data)
+    getCustomerTicklerData(6, true);
+
+    // Format the worksheet
+    formatCustomerTicklerWorksheet();
+
+    // Get summary
+    const summary = getCustomerTicklerSummary();
+
+    console.log(`Successfully generated Customer Tickler report: ${summary.totalCustomers} inactive customers (6+ months)`);
+
+    return summary;
+
+  } catch (error) {
+    console.error('Error running Customer Tickler 6 months:', error.toString());
+    SpreadsheetApp.getUi().alert('Error', 'Failed to generate Customer Tickler report: ' + error.toString(), SpreadsheetApp.getUi().ButtonSet.OK);
+    throw error;
+  }
+}
+
+/**
+ * Formats the Customer Tickler worksheet for better readability
+ */
+function formatCustomerTicklerWorksheet() {
+  const worksheet = getCustomerTicklerWorksheet();
+  const lastRow = worksheet.getLastRow();
+  const lastColumn = worksheet.getLastColumn();
+
+  if (lastRow > 1) {
+    // Add alternating row colors
+    const dataRange = worksheet.getRange(2, 1, lastRow - 1, lastColumn);
+    dataRange.applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY);
+
+    // Center align the days since last order column
+    const daysColumn = worksheet.getRange(2, 8, lastRow - 1, 1); // Column H
+    daysColumn.setHorizontalAlignment('center');
+
+    console.log('Customer Tickler worksheet formatted successfully');
+  }
+}
+
+/**
+ * Creates a summary of customer tickler data in the worksheet
+ * @returns {Object} Summary statistics
+ */
+function getCustomerTicklerSummary() {
+  const worksheet = getCustomerTicklerWorksheet();
+  const lastRow = worksheet.getLastRow();
+
+  if (lastRow <= 1) {
+    return {
+      totalCustomers: 0,
+      totalSalesLast2Years: 0,
+      averageDaysSinceLastOrder: 0,
+      customersByGroup: {}
+    };
+  }
+
+  // Get all data
+  const dataRange = worksheet.getRange(2, 1, lastRow - 1, worksheet.getLastColumn());
+  const data = dataRange.getValues();
+
+  const summary = {
+    totalCustomers: data.length,
+    totalSalesLast2Years: 0,
+    averageDaysSinceLastOrder: 0,
+    customersByGroup: {}
+  };
+
+  let totalDays = 0;
+  let customersWithDays = 0;
+
+  data.forEach(row => {
+    const customerGroup = row[2] || 'Unknown'; // Customer Group column
+    const salesLast2Years = parseFloat(row[6]) || 0; // Sales Last 2 Years column
+    const daysSinceLastOrder = parseInt(row[7]) || 0; // Days Since Last Order column
+
+    summary.totalSalesLast2Years += salesLast2Years;
+
+    if (daysSinceLastOrder > 0) {
+      totalDays += daysSinceLastOrder;
+      customersWithDays++;
+    }
+
+    if (summary.customersByGroup[customerGroup]) {
+      summary.customersByGroup[customerGroup]++;
+    } else {
+      summary.customersByGroup[customerGroup] = 1;
+    }
+  });
+
+  if (customersWithDays > 0) {
+    summary.averageDaysSinceLastOrder = Math.round(totalDays / customersWithDays);
+  }
+
+  console.log('Customer Tickler Summary:', summary);
+  return summary;
+}
+
+/**
+ * Clears all data from the Customer Tickler worksheet except headers
+ */
+function clearCustomerTicklerWorksheet() {
+  const worksheet = getCustomerTicklerWorksheet();
+  const lastRow = worksheet.getLastRow();
+
+  if (lastRow > 1) {
+    worksheet.getRange(2, 1, lastRow - 1, worksheet.getLastColumn()).clear();
+    console.log('Customer Tickler worksheet cleared');
+  } else {
+    console.log('Customer Tickler worksheet is already empty');
   }
 }

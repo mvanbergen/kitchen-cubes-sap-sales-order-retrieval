@@ -1217,3 +1217,509 @@ function exampleUsage() {
     Logger.log('Example usage error: ' + error.toString());
   }
 }
+
+/**
+ * Retrieves business partners who haven't placed orders in the specified time period
+ * Only includes business partners where U_CustomerGroup = '1' (Management Group)
+ * @param {string} cutoffDate - Date in YYYY-MM-DD format (orders before this date indicate inactive customers)
+ * @param {string} salesPeriodStart - Date in YYYY-MM-DD format (start date for 2-year sales calculation)
+ * @returns {Object} Object containing inactive customers and summary data
+ */
+function getInactiveCustomers(cutoffDate, salesPeriodStart) {
+  const config = getSAPConfig();
+  const loginUrl = `${config.SAP_BASE_URL}/Login`;
+
+  // Build the query to get business partners in Management Group (using code value '1')
+  const businessPartnersUrl = `${config.SAP_BASE_URL}/BusinessPartners?$filter=U_CustomerGroup eq '1'&$select=CardCode,CardName,U_CustomerGroup,U_Customer`;
+
+  const loginPayload = {
+    'CompanyDB': config.COMPANY_DB,
+    'UserName': config.USERNAME,
+    'Password': config.PASSWORD
+  };
+
+  const loginOptions = {
+    'method': 'POST',
+    'headers': {
+      'Content-Type': 'application/json'
+    },
+    'payload': JSON.stringify(loginPayload),
+    'muteHttpExceptions': true
+  };
+
+  try {
+    Logger.log('Authenticating and fetching inactive customers...');
+    Logger.log(`Cutoff date: ${cutoffDate}, Sales period start: ${salesPeriodStart}`);
+
+    // Step 1: Login
+    const loginResponse = UrlFetchApp.fetch(loginUrl, loginOptions);
+
+    if (loginResponse.getResponseCode() !== 200) {
+      const errorText = loginResponse.getContentText();
+      throw new Error(`Login failed: ${loginResponse.getResponseCode()}. ${errorText}`);
+    }
+
+    // Step 2: Extract session cookie
+    const headers = loginResponse.getAllHeaders();
+    let sessionCookie = null;
+
+    if (headers['Set-Cookie']) {
+      const cookies = Array.isArray(headers['Set-Cookie']) ? headers['Set-Cookie'] : [headers['Set-Cookie']];
+
+      for (const cookie of cookies) {
+        if (cookie && cookie.includes('B1SESSION')) {
+          sessionCookie = cookie.split(';')[0].trim();
+          break;
+        }
+      }
+    }
+
+    if (!sessionCookie) {
+      throw new Error('No session cookie found in login response');
+    }
+
+    Logger.log('Session cookie extracted successfully');
+
+    // Step 3: Fetch business partners in Management Group
+    const businessPartnersOptions = {
+      'method': 'GET',
+      'headers': {
+        'Cookie': sessionCookie,
+        'Content-Type': 'application/json'
+      },
+      'muteHttpExceptions': true
+    };
+
+    Logger.log('Business Partners URL:', businessPartnersUrl);
+
+    const businessPartnersResponse = UrlFetchApp.fetch(businessPartnersUrl, businessPartnersOptions);
+    const responseCode = businessPartnersResponse.getResponseCode();
+
+    Logger.log('Business Partners response code:', responseCode);
+
+    if (responseCode !== 200) {
+      const errorText = businessPartnersResponse.getContentText();
+      Logger.log('Business Partners error response:', errorText);
+      throw new Error(`Business Partners fetch failed: ${responseCode}. ${errorText}`);
+    }
+
+    const businessPartnersData = JSON.parse(businessPartnersResponse.getContentText());
+    const businessPartners = businessPartnersData.value || [];
+
+    Logger.log(`Found ${businessPartners.length} business partners with U_CustomerGroup = '1' (Management Group)`);
+
+    // Step 4: Debug - List all user-defined tables first
+    Logger.log('=== DEBUGGING USER-DEFINED TABLES ===');
+    try {
+      listUserDefinedTables(sessionCookie);
+    } catch (debugError) {
+      Logger.log('Failed to list user-defined tables: ' + debugError.toString());
+    }
+
+    // Step 5: Get lookup tables
+    let customerLookup = {};
+    let customerGroupLookup = {};
+
+    try {
+      customerLookup = getCustomerLookup(sessionCookie);
+      customerGroupLookup = getCustomerGroupLookup(sessionCookie);
+      Logger.log('Successfully retrieved customer and customer group lookup tables');
+    } catch (lookupError) {
+      Logger.log('Failed to get lookup tables, proceeding without them: ' + lookupError.toString());
+    }
+
+    // Step 6: For each business partner, get their order history
+    const inactiveCustomers = [];
+    let processedCount = 0;
+
+    for (const businessPartner of businessPartners) {
+      processedCount++;
+
+      if (processedCount % 10 === 0) {
+        Logger.log(`Processed ${processedCount}/${businessPartners.length} business partners...`);
+      }
+
+      try {
+        // Get last order info and total sales for past 2 years
+        const customerOrderInfo = getCustomerOrderHistory(sessionCookie, businessPartner.CardCode, cutoffDate, salesPeriodStart);
+
+        // If customer hasn't ordered since cutoff date, add to inactive list
+        if (!customerOrderInfo.hasRecentOrders) {
+          const inactiveCustomer = {
+            CardCode: businessPartner.CardCode,
+            CardName: businessPartner.CardName,
+            U_CustomerGroup: businessPartner.U_CustomerGroup,
+            U_Customer: businessPartner.U_Customer,
+            LastOrderDate: customerOrderInfo.lastOrderDate,
+            LastOrderAmount: customerOrderInfo.lastOrderAmount,
+            SalesLast2Years: customerOrderInfo.salesLast2Years
+          };
+
+          inactiveCustomers.push(inactiveCustomer);
+        }
+      } catch (customerError) {
+        Logger.log(`Error processing customer ${businessPartner.CardCode}: ${customerError.toString()}`);
+        // Continue with other customers
+      }
+    }
+
+    // Step 5: Logout
+    try {
+      const logoutOptions = {
+        'method': 'POST',
+        'headers': { 'Cookie': sessionCookie },
+        'muteHttpExceptions': true
+      };
+      UrlFetchApp.fetch(`${config.SAP_BASE_URL}/Logout`, logoutOptions);
+    } catch (logoutError) {
+      Logger.log('Logout error (ignored): ' + logoutError.toString());
+    }
+
+    Logger.log(`Successfully identified ${inactiveCustomers.length} inactive customers from ${businessPartners.length} total Management Group customers`);
+
+    // Return structured response like other SAP functions
+    return {
+      customers: inactiveCustomers,
+      customerLookup: customerLookup,
+      customerGroupLookup: customerGroupLookup,
+      totalManagementGroupCustomers: businessPartners.length,
+      inactiveCustomersCount: inactiveCustomers.length,
+      cutoffDate: cutoffDate,
+      salesPeriodStart: salesPeriodStart
+    };
+
+  } catch (error) {
+    Logger.log('Inactive customers fetch error: ' + error.toString());
+    throw error;
+  }
+}
+
+/**
+ * Get customer lookup table from U_CF_Customer User Defined Table
+ * @param {string} sessionCookie - The authenticated session cookie
+ * @returns {Object} Customer lookup object mapping codes to names
+ */
+function getCustomerLookup(sessionCookie) {
+  try {
+    Logger.log('Starting paginated customer lookup...');
+    const customerLookup = {};
+
+    const options = {
+      'method': 'GET',
+      'headers': {
+        'Cookie': sessionCookie,
+        'Content-Type': 'application/json'
+      },
+      'muteHttpExceptions': true
+    };
+
+    let skip = 0;
+    const pageSize = 20;
+    let totalRecords = 0;
+    let hasMoreRecords = true;
+
+    // Paginate through all customers (like salespeople lookup)
+    while (hasMoreRecords) {
+      const customerUrl = `${getSAPConfig().SAP_BASE_URL}/U_CF_CUSTOMER?$top=${pageSize}&$skip=${skip}`;
+      Logger.log(`Fetching customers page: skip=${skip}, top=${pageSize}`);
+
+      const response = UrlFetchApp.fetch(customerUrl, options);
+      const responseCode = response.getResponseCode();
+
+      if (responseCode === 200) {
+        const data = JSON.parse(response.getContentText());
+        const recordsInPage = data.value ? data.value.length : 0;
+
+        Logger.log(`Page ${Math.floor(skip / pageSize) + 1}: Retrieved ${recordsInPage} records`);
+
+        if (recordsInPage > 0) {
+          // Process the customers in this page
+          data.value.forEach(customer => {
+            const code = customer.Code;
+            const name = customer.Name;
+
+            if (code && name && name !== "Please select one" && code !== "-1") {
+              customerLookup[code] = name;
+              customerLookup[String(code)] = name;
+
+              // Debug logging for customer 305
+              if (String(code) === '305') {
+                Logger.log(`FOUND customer 305: Code="${code}", Name="${name}"`);
+              }
+            }
+          });
+
+          totalRecords += recordsInPage;
+
+          // Check if we should continue (if we got less than pageSize, we're done)
+          if (recordsInPage < pageSize) {
+            hasMoreRecords = false;
+            Logger.log(`Last page reached (${recordsInPage} < ${pageSize} records)`);
+          } else {
+            skip += pageSize;
+          }
+        } else {
+          hasMoreRecords = false;
+          Logger.log(`No records in page, stopping pagination`);
+        }
+      } else {
+        Logger.log(`Customer request failed with status ${responseCode}: ${response.getContentText()}`);
+        hasMoreRecords = false;
+      }
+
+      // Safety check to prevent infinite loops
+      if (skip > 1000) {
+        Logger.log(`Safety limit reached (skip > 1000), stopping pagination`);
+        hasMoreRecords = false;
+      }
+    }
+
+    Logger.log(`Completed customer lookup: ${totalRecords} total records, ${Object.keys(customerLookup).length} valid mappings`);
+
+    // Check if customer 305 was found
+    if (customerLookup['305']) {
+      Logger.log(`✅ Customer 305 found: "${customerLookup['305']}"`);
+    } else {
+      Logger.log(`❌ Customer 305 not found in lookup`);
+    }
+
+    return customerLookup;
+
+  } catch (error) {
+    Logger.log(`Error fetching customer lookup: ${error.toString()}`);
+  }
+
+  return {}; // Return empty object if lookup fails
+}
+
+/**
+ * Debug function to list all available user-defined tables
+ * @param {string} sessionCookie - The authenticated session cookie
+ * @returns {Array} Array of available user-defined table names
+ */
+function listUserDefinedTables(sessionCookie) {
+  try {
+    Logger.log('Starting paginated user-defined tables lookup...');
+    let allTables = [];
+
+    const options = {
+      'method': 'GET',
+      'headers': {
+        'Cookie': sessionCookie,
+        'Content-Type': 'application/json'
+      },
+      'muteHttpExceptions': true
+    };
+
+    let skip = 0;
+    const pageSize = 20;
+    let hasMoreRecords = true;
+
+    // Paginate through all user-defined tables
+    while (hasMoreRecords) {
+      const userTablesUrl = `${getSAPConfig().SAP_BASE_URL}/UserTablesMD?$top=${pageSize}&$skip=${skip}`;
+      Logger.log(`Fetching user tables page: skip=${skip}, top=${pageSize}`);
+
+      const response = UrlFetchApp.fetch(userTablesUrl, options);
+      const responseCode = response.getResponseCode();
+
+      if (responseCode === 200) {
+        const data = JSON.parse(response.getContentText());
+        const recordsInPage = data.value ? data.value.length : 0;
+
+        if (recordsInPage > 0) {
+          allTables = allTables.concat(data.value);
+
+          // Check if we should continue
+          if (recordsInPage < pageSize) {
+            hasMoreRecords = false;
+          } else {
+            skip += pageSize;
+          }
+        } else {
+          hasMoreRecords = false;
+        }
+      } else {
+        Logger.log(`User tables request failed with status ${responseCode}: ${response.getContentText()}`);
+        hasMoreRecords = false;
+      }
+
+      // Safety check
+      if (skip > 1000) {
+        hasMoreRecords = false;
+      }
+    }
+
+    Logger.log(`Found ${allTables.length} total user-defined tables:`);
+
+    // Look for CF tables specifically
+    const cfTables = allTables.filter(table =>
+      table.TableName.toLowerCase().includes('cf_') ||
+      table.TableName.toLowerCase().startsWith('cf')
+    );
+
+    if (cfTables.length > 0) {
+      Logger.log('=== CF TABLES FOUND ===');
+      cfTables.forEach(table => {
+        Logger.log(`  *** ${table.TableName} - ${table.TableDescription} ***`);
+      });
+    }
+
+    // Look for customer-related tables
+    const customerTables = allTables.filter(table =>
+      table.TableName.toLowerCase().includes('customer') ||
+      table.TableDescription.toLowerCase().includes('customer')
+    );
+
+    if (customerTables.length > 0) {
+      Logger.log('=== CUSTOMER-RELATED TABLES FOUND ===');
+      customerTables.forEach(table => {
+        Logger.log(`  *** ${table.TableName} - ${table.TableDescription} ***`);
+      });
+    }
+
+    return allTables;
+  } catch (error) {
+    Logger.log(`Error fetching user-defined tables: ${error.toString()}`);
+  }
+
+  return [];
+}
+
+/**
+ * Get customer group lookup table - tries to get from user defined field values
+ * @param {string} sessionCookie - The authenticated session cookie
+ * @returns {Object} Customer group lookup object mapping codes to names
+ */
+function getCustomerGroupLookup(sessionCookie) {
+  try {
+    // Try to get customer group lookup from UserFieldsMD for business partners
+    const url = `${getSAPConfig().SAP_BASE_URL}/UserFieldsMD?$filter=Name eq 'CustomerGroup' and TableName eq 'OCRD'`;
+    Logger.log(`Fetching customer group lookup from: ${url}`);
+
+    const options = {
+      'method': 'GET',
+      'headers': {
+        'Cookie': sessionCookie,
+        'Content-Type': 'application/json'
+      },
+      'muteHttpExceptions': true
+    };
+
+    const response = UrlFetchApp.fetch(url, options);
+    const responseCode = response.getResponseCode();
+
+    if (responseCode === 200) {
+      const data = JSON.parse(response.getContentText());
+      const customerGroupLookup = {};
+
+      if (data.value && data.value.length > 0) {
+        let foundMappings = 0;
+        data.value.forEach(item => {
+          if (item.ValidValuesMD && Array.isArray(item.ValidValuesMD)) {
+            item.ValidValuesMD.forEach(validValue => {
+              const vCode = validValue.Value;
+              const vName = validValue.Description;
+              if (vCode && vName && vCode !== vName) {
+                customerGroupLookup[vCode] = vName;
+                foundMappings++;
+              }
+            });
+          }
+        });
+
+        if (foundMappings > 0) {
+          Logger.log(`Successfully loaded ${foundMappings} customer group mappings`);
+          return customerGroupLookup;
+        }
+      }
+    } else {
+      Logger.log(`Customer group lookup request failed with status ${responseCode}`);
+    }
+  } catch (error) {
+    Logger.log(`Error fetching customer group lookup: ${error.toString()}`);
+  }
+
+  // If lookup fails, create a fallback mapping
+  Logger.log('Customer group lookup failed, using fallback mapping');
+  return {
+    '1': 'Management Group'
+  };
+}
+
+/**
+ * Helper function to get order history for a specific customer
+ * @param {string} sessionCookie - The authenticated session cookie
+ * @param {string} cardCode - The customer's CardCode
+ * @param {string} cutoffDate - Date in YYYY-MM-DD format (orders before this indicate inactive)
+ * @param {string} salesPeriodStart - Date in YYYY-MM-DD format (start of 2-year sales period)
+ * @returns {Object} Object with order history information
+ */
+function getCustomerOrderHistory(sessionCookie, cardCode, cutoffDate, salesPeriodStart) {
+  const config = getSAPConfig();
+
+  // Query for all orders from this customer since the sales period start
+  const ordersUrl = `${config.SAP_BASE_URL}/Orders?$filter=CardCode eq '${cardCode}' and DocDate ge '${salesPeriodStart}'&$select=DocDate,DocTotal&$orderby=DocDate desc`;
+
+  const options = {
+    'method': 'GET',
+    'headers': {
+      'Cookie': sessionCookie,
+      'Content-Type': 'application/json'
+    },
+    'muteHttpExceptions': true
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(ordersUrl, options);
+
+    if (response.getResponseCode() !== 200) {
+      Logger.log(`Orders query failed for customer ${cardCode}: ${response.getResponseCode()}`);
+      return {
+        hasRecentOrders: false,
+        lastOrderDate: null,
+        lastOrderAmount: 0,
+        salesLast2Years: 0
+      };
+    }
+
+    const data = JSON.parse(response.getContentText());
+    const orders = data.value || [];
+
+    let hasRecentOrders = false;
+    let lastOrderDate = null;
+    let lastOrderAmount = 0;
+    let salesLast2Years = 0;
+
+    if (orders.length > 0) {
+      // Calculate sales for last 2 years
+      salesLast2Years = orders.reduce((total, order) => total + (order.DocTotal || 0), 0);
+
+      // Get most recent order
+      const mostRecentOrder = orders[0]; // Already ordered by DocDate desc
+      lastOrderDate = mostRecentOrder.DocDate;
+      lastOrderAmount = mostRecentOrder.DocTotal || 0;
+
+      // Check if most recent order is after cutoff date
+      if (new Date(lastOrderDate) >= new Date(cutoffDate)) {
+        hasRecentOrders = true;
+      }
+    }
+
+    return {
+      hasRecentOrders: hasRecentOrders,
+      lastOrderDate: lastOrderDate,
+      lastOrderAmount: lastOrderAmount,
+      salesLast2Years: salesLast2Years
+    };
+
+  } catch (error) {
+    Logger.log(`Error fetching order history for customer ${cardCode}: ${error.toString()}`);
+    return {
+      hasRecentOrders: false,
+      lastOrderDate: null,
+      lastOrderAmount: 0,
+      salesLast2Years: 0
+    };
+  }
+}
