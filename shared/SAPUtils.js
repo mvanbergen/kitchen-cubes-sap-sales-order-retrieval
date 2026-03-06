@@ -1280,7 +1280,10 @@ function getInactiveCustomers(cutoffDate, salesPeriodStart) {
 
     Logger.log('Session cookie extracted successfully');
 
-    // Step 3: Fetch business partners in Management Group
+    // Step 3: Fetch ALL business partners in Management Group (paginated)
+    Logger.log('Starting paginated business partners lookup...');
+    let businessPartners = [];
+
     const businessPartnersOptions = {
       'method': 'GET',
       'headers': {
@@ -1290,23 +1293,62 @@ function getInactiveCustomers(cutoffDate, salesPeriodStart) {
       'muteHttpExceptions': true
     };
 
-    Logger.log('Business Partners URL:', businessPartnersUrl);
+    let skip = 0;
+    const pageSize = 20;
+    let totalRecords = 0;
+    let hasMoreRecords = true;
 
-    const businessPartnersResponse = UrlFetchApp.fetch(businessPartnersUrl, businessPartnersOptions);
-    const responseCode = businessPartnersResponse.getResponseCode();
+    // Paginate through all business partners in Management Group
+    while (hasMoreRecords) {
+      const paginatedUrl = `${config.SAP_BASE_URL}/BusinessPartners?$filter=U_CustomerGroup eq '1'&$select=CardCode,CardName,U_CustomerGroup,U_Customer&$top=${pageSize}&$skip=${skip}`;
+      Logger.log(`Fetching business partners page: skip=${skip}, top=${pageSize}`);
 
-    Logger.log('Business Partners response code:', responseCode);
+      const response = UrlFetchApp.fetch(paginatedUrl, businessPartnersOptions);
+      const responseCode = response.getResponseCode();
 
-    if (responseCode !== 200) {
-      const errorText = businessPartnersResponse.getContentText();
-      Logger.log('Business Partners error response:', errorText);
-      throw new Error(`Business Partners fetch failed: ${responseCode}. ${errorText}`);
+      if (responseCode === 200) {
+        const data = JSON.parse(response.getContentText());
+        const recordsInPage = data.value ? data.value.length : 0;
+
+        Logger.log(`Page ${Math.floor(skip / pageSize) + 1}: Retrieved ${recordsInPage} business partners`);
+
+        if (recordsInPage > 0) {
+          businessPartners = businessPartners.concat(data.value);
+          totalRecords += recordsInPage;
+
+          // Check if we should continue
+          if (recordsInPage < pageSize) {
+            hasMoreRecords = false;
+            Logger.log(`Last page reached (${recordsInPage} < ${pageSize} records)`);
+          } else {
+            skip += pageSize;
+          }
+        } else {
+          hasMoreRecords = false;
+          Logger.log(`No records in page, stopping pagination`);
+        }
+      } else {
+        const errorText = response.getContentText();
+        Logger.log(`Business Partners page ${Math.floor(skip / pageSize) + 1} failed: ${responseCode}. ${errorText}`);
+        throw new Error(`Business Partners fetch failed: ${responseCode}. ${errorText}`);
+      }
+
+      // Safety check to prevent infinite loops
+      if (skip > 1000) {
+        Logger.log(`Safety limit reached (skip > 1000), stopping pagination`);
+        hasMoreRecords = false;
+      }
     }
 
-    const businessPartnersData = JSON.parse(businessPartnersResponse.getContentText());
-    const businessPartners = businessPartnersData.value || [];
+    Logger.log(`Completed business partners lookup: ${totalRecords} total records with U_CustomerGroup = '1' (Management Group)`);
 
-    Logger.log(`Found ${businessPartners.length} business partners with U_CustomerGroup = '1' (Management Group)`);
+    // Debug: Show sample business partners being processed
+    if (businessPartners.length > 0) {
+      Logger.log('Sample Management Group customers:');
+      businessPartners.slice(0, 5).forEach(bp => {
+        Logger.log(`  ${bp.CardCode} - ${bp.CardName} (Group: ${bp.U_CustomerGroup}, Customer: ${bp.U_Customer})`);
+      });
+    }
 
     // Step 4: Debug - List all user-defined tables first
     Logger.log('=== DEBUGGING USER-DEFINED TABLES ===');
@@ -1355,7 +1397,10 @@ function getInactiveCustomers(cutoffDate, salesPeriodStart) {
             SalesLast2Years: customerOrderInfo.salesLast2Years
           };
 
+          Logger.log(`INACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate || 'Never'}, Sales 2yr: $${customerOrderInfo.salesLast2Years}`);
           inactiveCustomers.push(inactiveCustomer);
+        } else {
+          Logger.log(`ACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate}, Sales 2yr: $${customerOrderInfo.salesLast2Years}`);
         }
       } catch (customerError) {
         Logger.log(`Error processing customer ${businessPartner.CardCode}: ${customerError.toString()}`);
