@@ -1394,13 +1394,15 @@ function getInactiveCustomers(cutoffDate, salesPeriodStart) {
             U_Customer: businessPartner.U_Customer,
             LastOrderDate: customerOrderInfo.lastOrderDate,
             LastOrderAmount: customerOrderInfo.lastOrderAmount,
-            SalesLast2Years: customerOrderInfo.salesLast2Years
+            SalesLast2Years: customerOrderInfo.salesLast2Years,
+            SalesLast3Years: customerOrderInfo.salesLast3Years,
+            LifetimeSales: customerOrderInfo.lifetimeSales
           };
 
-          Logger.log(`INACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate || 'Never'}, Sales 2yr: $${customerOrderInfo.salesLast2Years}`);
+          Logger.log(`INACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate || 'Never'}, Sales 2yr: $${customerOrderInfo.salesLast2Years}, 3yr: $${customerOrderInfo.salesLast3Years}, Lifetime: $${customerOrderInfo.lifetimeSales}`);
           inactiveCustomers.push(inactiveCustomer);
         } else {
-          Logger.log(`ACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate}, Sales 2yr: $${customerOrderInfo.salesLast2Years}`);
+          Logger.log(`ACTIVE: ${businessPartner.CardCode} - Last order: ${customerOrderInfo.lastOrderDate}, Sales 2yr: $${customerOrderInfo.salesLast2Years}, 3yr: $${customerOrderInfo.salesLast3Years}, Lifetime: $${customerOrderInfo.lifetimeSales}`);
         }
       } catch (customerError) {
         Logger.log(`Error processing customer ${businessPartner.CardCode}: ${customerError.toString()}`);
@@ -1697,14 +1699,14 @@ function getCustomerGroupLookup(sessionCookie) {
  * @param {string} sessionCookie - The authenticated session cookie
  * @param {string} cardCode - The customer's CardCode
  * @param {string} cutoffDate - Date in YYYY-MM-DD format (orders before this indicate inactive)
- * @param {string} salesPeriodStart - Date in YYYY-MM-DD format (start of 2-year sales period)
+ * @param {string} salesPeriodStart - Date in YYYY-MM-DD format (start of 2-year sales period - now only used for 2-year sales calc)
  * @returns {Object} Object with order history information
  */
 function getCustomerOrderHistory(sessionCookie, cardCode, cutoffDate, salesPeriodStart) {
   const config = getSAPConfig();
 
-  // Query for all orders from this customer since the sales period start
-  const ordersUrl = `${config.SAP_BASE_URL}/Orders?$filter=CardCode eq '${cardCode}' and DocDate ge '${salesPeriodStart}'&$select=DocDate,DocTotal&$orderby=DocDate desc`;
+  // Get ALL orders for lifetime sales AND last order date
+  const allOrdersUrl = `${config.SAP_BASE_URL}/Orders?$filter=CardCode eq '${cardCode}'&$select=DocDate,DocTotal&$orderby=DocDate desc`;
 
   const options = {
     'method': 'GET',
@@ -1716,46 +1718,58 @@ function getCustomerOrderHistory(sessionCookie, cardCode, cutoffDate, salesPerio
   };
 
   try {
-    const response = UrlFetchApp.fetch(ordersUrl, options);
-
-    if (response.getResponseCode() !== 200) {
-      Logger.log(`Orders query failed for customer ${cardCode}: ${response.getResponseCode()}`);
-      return {
-        hasRecentOrders: false,
-        lastOrderDate: null,
-        lastOrderAmount: 0,
-        salesLast2Years: 0
-      };
-    }
-
-    const data = JSON.parse(response.getContentText());
-    const orders = data.value || [];
-
     let hasRecentOrders = false;
     let lastOrderDate = null;
     let lastOrderAmount = 0;
     let salesLast2Years = 0;
+    let salesLast3Years = 0;
+    let lifetimeSales = 0;
 
-    if (orders.length > 0) {
-      // Calculate sales for last 2 years
-      salesLast2Years = orders.reduce((total, order) => total + (order.DocTotal || 0), 0);
+    // Get ALL orders (for lifetime sales, last order date, and period calculations)
+    const allOrdersResponse = UrlFetchApp.fetch(allOrdersUrl, options);
 
-      // Get most recent order
-      const mostRecentOrder = orders[0]; // Already ordered by DocDate desc
-      lastOrderDate = mostRecentOrder.DocDate;
-      lastOrderAmount = mostRecentOrder.DocTotal || 0;
+    if (allOrdersResponse.getResponseCode() === 200) {
+      const allOrdersData = JSON.parse(allOrdersResponse.getContentText());
+      const allOrders = allOrdersData.value || [];
 
-      // Check if most recent order is after cutoff date
-      if (new Date(lastOrderDate) >= new Date(cutoffDate)) {
-        hasRecentOrders = true;
+      if (allOrders.length > 0) {
+        // Calculate lifetime sales from ALL orders
+        lifetimeSales = allOrders.reduce((total, order) => total + (order.DocTotal || 0), 0);
+
+        // Get the most recent order (first in DESC ordered list)
+        const mostRecentOrder = allOrders[0];
+        lastOrderDate = mostRecentOrder.DocDate;
+        lastOrderAmount = mostRecentOrder.DocTotal || 0;
+
+        // Check if most recent order is after cutoff date (ONLY criteria for inactive determination)
+        if (new Date(lastOrderDate) >= new Date(cutoffDate)) {
+          hasRecentOrders = true;
+        }
+
+        // Calculate 2-year sales (informational only - not used for filtering)
+        const twoYearsAgoDate = new Date(salesPeriodStart);
+        salesLast2Years = allOrders
+          .filter(order => new Date(order.DocDate) >= twoYearsAgoDate)
+          .reduce((total, order) => total + (order.DocTotal || 0), 0);
+
+        // Calculate 3-year sales (informational only)
+        const threeYearsAgo = new Date();
+        threeYearsAgo.setFullYear(threeYearsAgo.getFullYear() - 3);
+        salesLast3Years = allOrders
+          .filter(order => new Date(order.DocDate) >= threeYearsAgo)
+          .reduce((total, order) => total + (order.DocTotal || 0), 0);
       }
+    } else {
+      Logger.log(`All orders query failed for customer ${cardCode}: ${allOrdersResponse.getResponseCode()}`);
     }
 
     return {
       hasRecentOrders: hasRecentOrders,
       lastOrderDate: lastOrderDate,
       lastOrderAmount: lastOrderAmount,
-      salesLast2Years: salesLast2Years
+      salesLast2Years: salesLast2Years,
+      salesLast3Years: salesLast3Years,
+      lifetimeSales: lifetimeSales
     };
 
   } catch (error) {
@@ -1764,7 +1778,9 @@ function getCustomerOrderHistory(sessionCookie, cardCode, cutoffDate, salesPerio
       hasRecentOrders: false,
       lastOrderDate: null,
       lastOrderAmount: 0,
-      salesLast2Years: 0
+      salesLast2Years: 0,
+      salesLast3Years: 0,
+      lifetimeSales: 0
     };
   }
 }

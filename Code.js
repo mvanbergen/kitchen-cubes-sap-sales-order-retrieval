@@ -1297,6 +1297,8 @@ function getCustomerTicklerHeaders() {
     'Last Order Date',
     'Last Order Amount',
     'Sales Last 2 Years',
+    'Sales Last 3 Years',
+    'Lifetime Sales',
     'Days Since Last Order'
   ];
 }
@@ -1411,6 +1413,8 @@ function writeCustomerTicklerToWorksheet(customerData, clearExisting = false, mo
     // Format currency values
     const lastOrderAmount = customer.LastOrderAmount || 0;
     const salesLast2Years = customer.SalesLast2Years || 0;
+    const salesLast3Years = customer.SalesLast3Years || 0;
+    const lifetimeSales = customer.LifetimeSales || 0;
 
     // Use lookup tables to get descriptive names
     const customerGroupName = customerGroupLookup[customer.U_CustomerGroup] || customer.U_CustomerGroup || '';
@@ -1447,6 +1451,8 @@ function writeCustomerTicklerToWorksheet(customerData, clearExisting = false, mo
       formattedLastOrderDate,            // Last Order Date
       lastOrderAmount,                   // Last Order Amount
       salesLast2Years,                   // Sales Last 2 Years
+      salesLast3Years,                   // Sales Last 3 Years
+      lifetimeSales,                     // Lifetime Sales
       daysSinceLastOrder                 // Days Since Last Order
     ];
 
@@ -1465,9 +1471,13 @@ function writeCustomerTicklerToWorksheet(customerData, clearExisting = false, mo
   // Format currency columns
   const lastOrderAmountColumn = 6; // Column F
   const salesLast2YearsColumn = 7; // Column G
+  const salesLast3YearsColumn = 8; // Column H
+  const lifetimeSalesColumn = 9;    // Column I
 
   worksheet.getRange(startRow, lastOrderAmountColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
   worksheet.getRange(startRow, salesLast2YearsColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
+  worksheet.getRange(startRow, salesLast3YearsColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
+  worksheet.getRange(startRow, lifetimeSalesColumn, dataRows.length, 1).setNumberFormat('$#,##0.00');
 
   // Auto-resize columns
   worksheet.autoResizeColumns(1, dataRows[0].length);
@@ -1544,8 +1554,8 @@ function formatCustomerTicklerWorksheet() {
     const dataRange = worksheet.getRange(2, 1, lastRow - 1, lastColumn);
     dataRange.applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY);
 
-    // Center align the days since last order column
-    const daysColumn = worksheet.getRange(2, 8, lastRow - 1, 1); // Column H
+    // Center align the days since last order column (now column J)
+    const daysColumn = worksheet.getRange(2, 10, lastRow - 1, 1); // Column J
     daysColumn.setHorizontalAlignment('center');
 
     console.log('Customer Tickler worksheet formatted successfully');
@@ -1564,6 +1574,7 @@ function getCustomerTicklerSummary() {
     return {
       totalCustomers: 0,
       totalSalesLast2Years: 0,
+      totalSalesLast3Years: 0,
       averageDaysSinceLastOrder: 0,
       customersByGroup: {}
     };
@@ -1583,12 +1594,18 @@ function getCustomerTicklerSummary() {
   let totalDays = 0;
   let customersWithDays = 0;
 
+  let totalLifetimeSales = 0;
+
   data.forEach(row => {
     const customerGroup = row[2] || 'Unknown'; // Customer Group column
     const salesLast2Years = parseFloat(row[6]) || 0; // Sales Last 2 Years column
-    const daysSinceLastOrder = parseInt(row[7]) || 0; // Days Since Last Order column
+    const salesLast3Years = parseFloat(row[7]) || 0; // Sales Last 3 Years column
+    const lifetimeSales = parseFloat(row[8]) || 0; // Lifetime Sales column
+    const daysSinceLastOrder = parseInt(row[9]) || 0; // Days Since Last Order column
 
     summary.totalSalesLast2Years += salesLast2Years;
+    summary.totalSalesLast3Years += salesLast3Years;
+    totalLifetimeSales += lifetimeSales;
 
     if (daysSinceLastOrder > 0) {
       totalDays += daysSinceLastOrder;
@@ -1601,6 +1618,8 @@ function getCustomerTicklerSummary() {
       summary.customersByGroup[customerGroup] = 1;
     }
   });
+
+  summary.totalLifetimeSales = totalLifetimeSales;
 
   if (customersWithDays > 0) {
     summary.averageDaysSinceLastOrder = Math.round(totalDays / customersWithDays);
